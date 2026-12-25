@@ -259,7 +259,7 @@
   <footer>
     <span id="txtFooter1"></span><br>
     <span id="txtFooter2">台灣合唱音樂中心製作 · Harmony Ears</span><br>
-    <span style="opacity:.5;"><span id="txtVersionPrefix">App 版本：</span>v2.7</span><br>
+    <span style="opacity:.5;"><span id="txtVersionPrefix">App 版本：</span>v2.8</span><br>
     <span>© 2026 TCMC · <a href="https://creativecommons.org/licenses/by-nc/4.0/" style="color:inherit">CC BY-NC 4.0</a> · 教學使用不限收費，詳見 <a href="https://tcmctw.github.io/" style="color:inherit">tcmctw.github.io</a></span>
   </footer>
 
@@ -704,7 +704,7 @@ const CONFIG = {
   SING_SMOOTH_OPTIONS: [1, 3, 5], // 進階設定可選的平滑點數 smoothing choices in advanced settings
   SING_TOLC_MIN: 5, SING_TOLC_MAX: 200, SING_TOLC_STEP: 5,      // 容差滑桿(±cent);保留 40/100 等原可選值 tolerance slider bounds (cents); original values like 40/100 stay selectable
   SING_RATIO_MIN: 0.5, SING_RATIO_MAX: 0.95, SING_RATIO_STEP: 0.05, // 及格比例滑桿 pass-ratio slider bounds
-  APP_VERSION: 'v2.7',
+  APP_VERSION: 'v2.8',
   DIAG_MIN_FRAMES: 20,         // 診斷報告至少需要的分析 frame(約 1 秒),不足就直說資料不足 minimum analyzed frames before the diagnostic report may conclude (~1 s)
   DIAG_QUIET_PCT: 0.5,         // 幾乎無聲的時間比例超過此值:報告提醒收音偏小。猜的,靠實測調 near-silent fraction that flags low capture; guess, tune from real use
   DIAG_VOICE_PCT: 0.4,         // 有聲但認不出音高的比例超過此值:報告提醒偵測不穩。猜的 voiced-but-unrecognized fraction that flags unstable detection; guess
@@ -1004,15 +1004,44 @@ let singStream = null, singSource = null, singAnalyser = null, singBuf = null;
 let singMonitor = null, singTrace = [], singCentsNow = null;
 let singTimer = null, singSession = null, singTarget = 0, singStartMs = 0;
 
+function resumeAudio(c){
+  try { return Promise.resolve(c.resume()).catch(() => {}); } catch(e){ return Promise.resolve(); }
+}
 function ensureCtx(){
   if(!ctx){
-    ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' }); // 最低延遲 lowest practical latency
-    master = ctx.createGain();
+    const c = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    ctx = c;
+    master = c.createGain();
     master.gain.value = 0;
-    master.connect(ctx.destination);
-    ctx.onstatechange = () => { if(ctx.state === 'suspended' || ctx.state === 'interrupted'){ try{ ctx.resume(); }catch(e){} } };
+    master.connect(c.destination);
+    c.onstatechange = () => {
+      if(c === ctx && (c.state === 'suspended' || c.state === 'interrupted')){ resumeAudio(c); }
+    };
   }
-  if(ctx.state === 'suspended'){ ctx.resume(); }
+  if(ctx.state === 'suspended' || ctx.state === 'interrupted'){ resumeAudio(ctx); }
+  return ctx;
+}
+
+function freshAudio(){
+  const old = ctx;
+  if(old){
+    old.onstatechange = null;
+    if(refVoice){ try{ refVoice.stop(); }catch(e){} refVoice = null; }
+    if(adjVoice){ try{ adjVoice.stop(); }catch(e){} adjVoice = null; }
+    try{ master.disconnect(); }catch(e){}
+    if(old.state !== 'closed'){ try { Promise.resolve(old.close()).catch(() => {}); } catch(e){} }
+  }
+  ctx = null; master = null;
+  return ensureCtx();
+}
+
+async function audioReady(c){
+  const t = c.currentTime, deadline = performance.now() + 2000;
+  while(c === ctx && performance.now() < deadline){
+    if(c.state === 'running' && c.currentTime > t){ return true; }
+    await new Promise(ok => setTimeout(ok, 20));
+  }
+  return false;
 }
 
 function makeVoice(level){
@@ -1288,8 +1317,8 @@ function adjVoiceLevel(){
 }
 
 function togglePlay(){
-  ensureCtx();
   if(!state.playing){
+    freshAudio();
     refVoice = makeVoice();
     adjVoice = makeVoice(adjVoiceLevel());
     applyFreqs(false);
@@ -1452,8 +1481,7 @@ async function prepMic(){
     showSingResult(false, t('singMicDenied'), '');
     return;
   }
-  ensureCtx();
-  if(ctx.state !== 'running'){ try{ await ctx.resume(); }catch(e){} }
+  const prepContext = (state.playing) ? ensureCtx() : freshAudio();
   micPrepping = true; updateSingUI();
   try{
     singStream = await navigator.mediaDevices.getUserMedia({
@@ -1467,8 +1495,9 @@ async function prepMic(){
   }
   // v2.3: 等到真的收到聲音(peak>0)才算就緒;Safari 允許權限後要過一下才把麥克風接上,只等 getUserMedia resolve 會留下一段無聲窗口 only call it ready once real samples arrive (peak>0); Safari takes a moment to attach the mic after permission, so resolving getUserMedia alone leaves a dead window
   try{
-    const src = ctx.createMediaStreamSource(singStream);
-    const an = ctx.createAnalyser(); an.fftSize = 2048;
+    const c = prepContext === ctx ? prepContext : ctx;
+    const src = c.createMediaStreamSource(singStream);
+    const an = c.createAnalyser(); an.fftSize = 2048;
     src.connect(an);
     const buf = new Float32Array(an.fftSize);
     const deadline = performance.now() + 5000; // 最多等 5 秒,等不到也放行(可能是極安靜環境) give up after 5 s (very quiet room)
@@ -1488,7 +1517,8 @@ async function prepMic(){
   updateSingUI();
 }
 async function startSingInner(){
-  ensureCtx();
+  const c = freshAudio();
+  state.playing = false;
   if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
     showSingResult(false, t('singMicDenied'), '');
     return;
@@ -1502,7 +1532,14 @@ async function startSingInner(){
         audio: { echoCancellation: CONFIG.SING_MIC_ECHO_CANCELLATION, noiseSuppression: CONFIG.SING_MIC_NOISE_SUPPRESSION, autoGainControl: CONFIG.SING_MIC_AUTO_GAIN }
       });
     }
-    if(ctx.state !== 'running'){ try{ await ctx.resume(); }catch(e){} }
+    if(!await audioReady(c)){
+      if(c === ctx){
+        if(micLive()) singIdleTimer = setTimeout(releaseMic, 60000);
+        showSingResult(false, document.documentElement.lang === 'en' ? 'Audio is not ready. Press Start again.' : '音訊尚未就緒，請再按開始。', '');
+      }
+      return;
+    }
+    if(state.mode !== 'sing' || !micLive()){ return; }
   }catch(err){
     showSingResult(false, (err && err.name === 'NotFoundError') ? t('singMicNone') : t('singMicDenied'), '');
     return;
